@@ -1,11 +1,9 @@
 import os
 import json
+import argparse
 import requests as r
 from tqdm import tqdm
 from wcwidth import wcwidth
-
-# from qrcodeLogin import get_session
-from passwdLogin import get_session
 
 #import
 
@@ -22,25 +20,29 @@ def sanitize_filename(name: str) -> str:
 
 
 def download(url: str, fname: str):
-    resp = r.get(url, stream=True, headers=headers, timeout=30)
-    resp.raise_for_status()
-    total = int(resp.headers.get("content-length", 0))
-
     directory = os.path.dirname(fname)
     if directory and not os.path.exists(directory):
         print(f"目录 '{directory}' 不存在，正在创建...")
         os.makedirs(directory, exist_ok=True)#create dir
 
-    with open(fname, "wb") as file, tqdm(
-        desc=fname.split("/")[-1],
-        total=total,
-        unit="iB",
-        unit_scale=True,
-        unit_divisor=1024,
-    ) as bar:
-        for data in resp.iter_content(chunk_size=1024):
-            size = file.write(data)
-            bar.update(size)
+    # Only publish the final filename after the entire response is received.
+    temp_name = fname + ".part"
+    with r.get(url, stream=True, headers=headers, timeout=30) as resp:
+        resp.raise_for_status()
+        total = int(resp.headers.get("content-length", 0))
+        with open(temp_name, "wb") as file, tqdm(
+            desc=os.path.basename(fname),
+            total=total,
+            unit="iB",
+            unit_scale=True,
+            unit_divisor=1024,
+        ) as bar:
+            for data in resp.iter_content(chunk_size=1024):
+                size = file.write(data)
+                bar.update(size)
+            if total and bar.n != total:
+                raise IOError(f"下载不完整：{fname}（{bar.n}/{total} 字节）")
+    os.replace(temp_name, fname)
 
 
 def while_get(url):
@@ -65,6 +67,13 @@ def response_json(resp):
     # Some endpoints return UTF-8 BOM, which breaks requests.Response.json().
     return json.loads(resp.text.lstrip("\ufeff"))
 
+
+parser = argparse.ArgumentParser(description="下载数字化教学平台课件")
+parser.add_argument("--full", action="store_true", help="重新下载并替换已存在的课件和视频")
+args = parser.parse_args()
+
+# from qrcodeLogin import get_session
+from passwdLogin import get_session
 
 os.system("md download >nul 2>nul")
 
@@ -124,12 +133,21 @@ while(1):
         for i in e["uploads"]:
             reference_id = i["reference_id"]
             name = sanitize_filename(i["name"])
+            target_path = os.path.join(
+                "download", f"{course_id}-{safe_course_name}", name
+            )
+            # Existing nonempty files are treated as complete; new downloads
+            # use .part so an interrupted transfer is never mistaken for one.
+            if not args.full and os.path.isfile(target_path) and os.path.getsize(target_path) > 0:
+                print(f"已存在，跳过：{target_path}")
+                continue
+
             content = while_get(
                 f"https://lnt.xmu.edu.cn/api/uploads/reference/{reference_id}/url"
             )
             content = response_json(content)
             url = content["url"]
-            download(url, f"./download/{course_id}-{safe_course_name}/{name}")
+            download(url, target_path)
             q+=1
 
 
